@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MOVIES_PATH = ROOT / "data" / "raw" / "ml-latest-small" / "movies.csv"
 GENRE_WEIGHT = 0.15
 SHRINK = 3.0
+MIN_SUPPORT = 5
+
 
 def resolve_movie(query: str, movies: pd.DataFrame):
     q = query.strip().lower()
@@ -69,10 +71,10 @@ def main() -> None:
         vn = float(np.linalg.norm(v))
         return 0.0 if vn == 0 else float(np.dot(target_vec, v) / (tn * vn))
 
-    if mid in i2i:
+    if mid in i2i and int(popularity.get(mid, 0)) >= MIN_SUPPORT:
         tj = i2i[mid]
         cf_row = sim[tj]
-        common = np.asarray(mat.T @ mat[:, tj]).ravel()  # users who liked both
+        common = (mat.T @ mat[:, tj]).toarray().ravel()  # users who liked both
         print(f"(Source movie has {int(popularity.get(mid, 0))} training interactions)")
         cands = []
         for j, it in enumerate(items):
@@ -85,11 +87,15 @@ def main() -> None:
             cands.append((it, cf_shrunk, gs, cf_shrunk + GENRE_WEIGHT * gs,
                           int(popularity.get(it, 0))))
     else:
-        print("(Not enough training interactions for this movie — using genre-only fallback.)")
-        cands = [
-            (it, 0.0, genre_sim(it), genre_sim(it), int(popularity.get(it, 0)))
-            for it in item_genre if it != mid
-        ]
+        print("(Source movie has too few training interactions — using genre + popularity fallback.)")
+        cands = []
+        for it in item_genre:
+            if it == mid:
+                continue
+            gs = genre_sim(it)
+            pop = int(popularity.get(it, 0))
+            score = gs + 0.05 * float(np.log1p(pop))
+            cands.append((it, 0.0, gs, score, pop))
 
     cands.sort(key=lambda x: x[3], reverse=True)
     print(f"\n{'#':>2}  {'similar movie':<52} {'score':>6} {'cf':>6} {'genre':>5}  genres")
