@@ -5,6 +5,7 @@ from typing import Callable, Dict, List
 import pandas as pd
 
 from src.recsys.baseline import recommend_popularity
+from src.recsys.cf import mf_backend, recommend_item_cf, recommend_mf
 from src.recsys.evaluate import evaluate_users
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,7 +24,7 @@ RecommendFn = Callable[[pd.DataFrame, pd.DataFrame, int], Dict[int, List[int]]]
 def load_splits() -> pd.DataFrame:
     if not SPLITS_PATH.exists():
         raise FileNotFoundError(
-            f"{SPLITS_PATH} not found. Run `python src/recsys/split.py` first."
+            f"{SPLITS_PATH} not found. Run `python -m src.recsys.split` first."
         )
     return pd.read_parquet(SPLITS_PATH)
 
@@ -73,10 +74,15 @@ def log_results(rows: List[dict]) -> None:
 
 def main() -> None:
     splits = load_splits()
-    rows = [
-        run_model("popularity", recommend_popularity, splits, split_name, k=10)
-        for split_name in ("val", "test")
+    models = [
+        ("popularity", recommend_popularity),
+        ("item_cf", recommend_item_cf),
+        (f"mf_{mf_backend()}", recommend_mf),
     ]
+    rows = []
+    for name, fn in models:
+        for split_name in ("val", "test"):
+            rows.append(run_model(name, fn, splits, split_name, k=10))
     log_results(rows)
 
 
