@@ -13,7 +13,7 @@ from src.recsys.run_experiments import load_splits
 ROOT = Path(__file__).resolve().parents[2]
 MOVIES_PATH = ROOT / "data" / "raw" / "ml-latest-small" / "movies.csv"
 GENRE_WEIGHT = 0.15
-
+SHRINK = 3.0
 
 def resolve_movie(query: str, movies: pd.DataFrame):
     q = query.strip().lower()
@@ -22,11 +22,13 @@ def resolve_movie(query: str, movies: pd.DataFrame):
     if len(sub):
         row = sub.assign(_len=sub["title"].str.len()).sort_values("_len").iloc[0]
         return int(row["movieId"]), row["title"], sub["title"].tolist()[:5]
-    close = get_close_matches(q, titles.tolist(), n=5, cutoff=0.5)
+    by_lower = dict(zip(titles, movies["title"]))
+    close = get_close_matches(q, list(by_lower), n=5, cutoff=0.5)
     if not close:
         return None, None, []
+    orig = [by_lower[c] for c in close]
     row = movies[titles == close[0]].iloc[0]
-    return int(row["movieId"]), row["title"], close
+    return int(row["movieId"]), row["title"], orig
 
 
 def main() -> None:
@@ -70,13 +72,18 @@ def main() -> None:
     if mid in i2i:
         tj = i2i[mid]
         cf_row = sim[tj]
+        common = np.asarray(mat.T @ mat[:, tj]).ravel()  # users who liked both
+        print(f"(Source movie has {int(popularity.get(mid, 0))} training interactions)")
         cands = []
         for j, it in enumerate(items):
             if it == mid:
                 continue
             cf = float(cf_row[j])
+            co = float(common[j])
+            cf_shrunk = cf * (co / (co + SHRINK)) if co > 0 else 0.0
             gs = genre_sim(it)
-            cands.append((it, cf, gs, cf + GENRE_WEIGHT * gs, int(popularity.get(it, 0))))
+            cands.append((it, cf_shrunk, gs, cf_shrunk + GENRE_WEIGHT * gs,
+                          int(popularity.get(it, 0))))
     else:
         print("(Not enough training interactions for this movie — using genre-only fallback.)")
         cands = [
