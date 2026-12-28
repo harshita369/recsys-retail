@@ -78,7 +78,7 @@ def main() -> None:
         ("popularity", recommend_popularity),
         ("item_cf", recommend_item_cf),
         (f"mf_{mf_backend()}", recommend_mf),
-        ("ranker_lgbm", recommend_ranker),
+        ("ranker_lgbm_v2", recommend_ranker),
     ]
     rows = []
     for name, fn in models:

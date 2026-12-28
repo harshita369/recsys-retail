@@ -1,4 +1,4 @@
-"""Phase 9: two-stage recommender — ALS/item-CF candidates + LightGBM ranker."""
+"""Phase 9b: two-stage recommender — ALS/item-CF candidates + LGBMRanker (v2)."""
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -16,9 +16,9 @@ N_ALS_CAND = 100
 N_CF_CAND = 50
 
 FEATURES = [
-    "als_score", "cf_score", "als_rank", "cf_rank",
-    "item_popularity", "days_since_last_item",
-    "user_n_interactions", "genre_sim",
+    "als_score", "cf_score", "als_z", "cf_z",
+    "rrf_als", "rrf_cf", "log_popularity",
+    "days_since_last_item", "user_n_interactions", "genre_sim",
 ]
 
 
@@ -39,8 +39,6 @@ def _genre_vectors():
 
 
 class RetrieverState:
-    """Fits ALS + item-item CF on a fit table and builds candidate features."""
-
     def __init__(self, fit_df: pd.DataFrame):
         self.fit_df = fit_df
         mat, users, items, u2i, i2i = _build_user_item(fit_df)
@@ -110,7 +108,14 @@ class RetrieverState:
             prof = self._user_genre_profile(seen)
             prof_norm = float(np.linalg.norm(prof))
 
-            for j in cand_idx:
+            raw_als = np.array([als[j] for j in cand_idx], dtype=np.float32)
+            raw_cf = np.array([cf[j] for j in cand_idx], dtype=np.float32)
+            raw_als = np.nan_to_num(raw_als, neginf=-1e6)
+            raw_cf = np.nan_to_num(raw_cf, neginf=-1e6)
+            als_z = (raw_als - raw_als.mean()) / (raw_als.std() + 1e-9)
+            cf_z = (raw_cf - raw_cf.mean()) / (raw_cf.std() + 1e-9)
+
+            for k_i, j in enumerate(cand_idx):
                 item = self.items[j]
                 gvec = self.item_genre.get(item)
                 if gvec is not None and prof_norm > 0:
@@ -119,14 +124,17 @@ class RetrieverState:
                 else:
                     gsim = 0.0
 
+                pop = float(self.popularity.get(item, 0))
                 rows.append({
                     "user_id": user,
                     "item_id": item,
-                    "als_score": float(np.nan_to_num(als[j], neginf=-1e6)),
-                    "cf_score": float(np.nan_to_num(cf[j], neginf=-1e6)),
-                    "als_rank": int(als_rank[j]),
-                    "cf_rank": int(cf_rank[j]),
-                    "item_popularity": int(self.popularity.get(item, 0)),
+                    "als_score": float(raw_als[k_i]),
+                    "cf_score": float(raw_cf[k_i]),
+                    "als_z": float(als_z[k_i]),
+                    "cf_z": float(cf_z[k_i]),
+                    "rrf_als": 1.0 / (int(als_rank[j]) + 1),
+                    "rrf_cf": 1.0 / (int(cf_rank[j]) + 1),
+                    "log_popularity": float(np.log1p(pop)),
                     "days_since_last_item": float(self.days_since.get(item, 9999.0)),
                     "user_n_interactions": int(len(seen)),
                     "genre_sim": gsim,
@@ -141,7 +149,6 @@ class RetrieverState:
 
 
 def _make_inner_split(train_df: pd.DataFrame):
-    """Hold out each user's last TRAIN item as the ranker's training target."""
     df = train_df.sort_values(["user_id", "ts", "item_id"]).reset_index(drop=True)
     from_end = df.groupby("user_id").cumcount(ascending=False)
     targets = df[from_end == 0].set_index("user_id")["item_id"].to_dict()
@@ -153,13 +160,23 @@ def _train_ranker(train_df: pd.DataFrame):
     inner_hist, inner_targets = _make_inner_split(train_df)
     state_inner = RetrieverState(inner_hist)
     train_rows = state_inner.build_rows(inner_hist, targets=inner_targets)
+    train_rows = train_rows.sort_values(["user_id"]).reset_index(drop=True)
+    groups = train_rows.groupby("user_id", sort=True).size().to_numpy()
 
-    model = lgb.LGBMClassifier(
-        n_estimators=300, learning_rate=0.05, num_leaves=31,
-        subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
-        random_state=42, n_jobs=-1, verbose=-1,
+    model = lgb.LGBMRanker(
+        objective="lambdarank",
+        n_estimators=250,
+        learning_rate=0.05,
+        num_leaves=15,
+        min_child_samples=20,
+        subsample=0.8,
+        subsample_freq=1,
+        colsample_bytree=0.8,
+        random_state=42,
+        n_jobs=-1,
+        verbose=-1,
     )
-    model.fit(train_rows[FEATURES], train_rows["label"])
+    model.fit(train_rows[FEATURES], train_rows["label"].astype(int), group=groups)
     return model, train_rows
 
 
@@ -169,7 +186,7 @@ def recommend_ranker(train_df: pd.DataFrame, history_df: pd.DataFrame,
 
     state = RetrieverState(train_df)
     eval_rows = state.build_rows(history_df)
-    eval_rows["score"] = model.predict_proba(eval_rows[FEATURES])[:, 1]
+    eval_rows["score"] = model.predict(eval_rows[FEATURES])
 
     recs: Dict[int, List[int]] = {}
     for user, grp in eval_rows.groupby("user_id"):
