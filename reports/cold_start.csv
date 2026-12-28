@@ -1,0 +1,8 @@
+experiment,model,metric,value,n_users
+cold_users,popularity_fallback,recall@10,0.0413,121
+cold_users,popularity_fallback,ndcg@10,0.0275,121
+warm_users,popularity,recall@10,0.037,487
+warm_users,popularity,ndcg@10,0.0192,487
+cold_items,content_fallback,recall@10,0.0,35
+cold_items,content_fallback,ndcg@10,0.0,35
+cold_items,random_baseline,recall@10,0.0028,35
