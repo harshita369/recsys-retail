@@ -1,4 +1,4 @@
-"""Phase 9b: two-stage recommender — ALS/item-CF candidates + LGBMRanker (v2)."""
+"""Phase 9b: two-stage recommender — ALS/item-CF candidates + LGBMRanker + ALS blend (v4)."""
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -14,6 +14,7 @@ MOVIES_PATH = ROOT / "data" / "raw" / "ml-latest-small" / "movies.csv"
 
 N_ALS_CAND = 100
 N_CF_CAND = 50
+ALPHA_ALS = 1.0   # blend weight, tuned on validation (see tune_blend.py)
 
 FEATURES = [
     "als_score", "cf_score", "als_z", "cf_z",
@@ -108,10 +109,10 @@ class RetrieverState:
             prof = self._user_genre_profile(seen)
             prof_norm = float(np.linalg.norm(prof))
 
-            raw_als = np.array([als[j] for j in cand_idx], dtype=np.float32)
-            raw_cf = np.array([cf[j] for j in cand_idx], dtype=np.float32)
-            raw_als = np.nan_to_num(raw_als, neginf=-1e6)
-            raw_cf = np.nan_to_num(raw_cf, neginf=-1e6)
+            raw_als = np.nan_to_num(
+                np.array([als[j] for j in cand_idx], dtype=np.float32), neginf=-1e6)
+            raw_cf = np.nan_to_num(
+                np.array([cf[j] for j in cand_idx], dtype=np.float32), neginf=-1e6)
             als_z = (raw_als - raw_als.mean()) / (raw_als.std() + 1e-9)
             cf_z = (raw_cf - raw_cf.mean()) / (raw_cf.std() + 1e-9)
 
@@ -124,7 +125,6 @@ class RetrieverState:
                 else:
                     gsim = 0.0
 
-                pop = float(self.popularity.get(item, 0))
                 rows.append({
                     "user_id": user,
                     "item_id": item,
@@ -134,7 +134,7 @@ class RetrieverState:
                     "cf_z": float(cf_z[k_i]),
                     "rrf_als": 1.0 / (int(als_rank[j]) + 1),
                     "rrf_cf": 1.0 / (int(cf_rank[j]) + 1),
-                    "log_popularity": float(np.log1p(pop)),
+                    "log_popularity": float(np.log1p(float(self.popularity.get(item, 0)))),
                     "days_since_last_item": float(self.days_since.get(item, 9999.0)),
                     "user_n_interactions": int(len(seen)),
                     "genre_sim": gsim,
@@ -180,21 +180,30 @@ def _train_ranker(train_df: pd.DataFrame):
     return model, train_rows
 
 
-def recommend_ranker(train_df: pd.DataFrame, history_df: pd.DataFrame,
-                     k: int = 10) -> Dict[int, List[int]]:
-    model, train_rows = _train_ranker(train_df)
+def score_rows(model, state: RetrieverState, history_df: pd.DataFrame,
+               alpha: float) -> pd.DataFrame:
+    """Attach model score, within-user normalized score, and ALS blend."""
+    rows = state.build_rows(history_df)
+    rows["model_score"] = model.predict(rows[FEATURES])
+    grp = rows.groupby("user_id")["model_score"]
+    rows["model_z"] = (rows["model_score"] - grp.transform("mean")) / (grp.transform("std") + 1e-9)
+    rows["final_score"] = rows["model_z"] + alpha * rows["als_z"]
+    return rows
 
-    state = RetrieverState(train_df)
-    eval_rows = state.build_rows(history_df)
-    eval_rows["score"] = model.predict(eval_rows[FEATURES])
 
+def recs_from_scored(rows: pd.DataFrame, k: int = 10) -> Dict[int, List[int]]:
     recs: Dict[int, List[int]] = {}
-    for user, grp in eval_rows.groupby("user_id"):
-        top = grp.sort_values("score", ascending=False).head(k)
+    for user, grp in rows.groupby("user_id"):
+        top = grp.sort_values("final_score", ascending=False).head(k)
         recs[int(user)] = top["item_id"].astype(int).tolist()
-
-    gains = model.booster_.feature_importance(importance_type="gain")
-    print("Feature gain:", dict(zip(FEATURES, [round(float(g), 1) for g in gains])))
-    print(f"Ranker trained on {len(train_rows):,} rows, "
-          f"{int(train_rows['label'].sum()):,} positives")
     return recs
+
+
+def recommend_ranker(train_df: pd.DataFrame, history_df: pd.DataFrame,
+                     k: int = 10, alpha: float = ALPHA_ALS) -> Dict[int, List[int]]:
+    model, train_rows = _train_ranker(train_df)
+    state = RetrieverState(train_df)
+    rows = score_rows(model, state, history_df, alpha)
+    print(f"Ranker trained on {len(train_rows):,} rows, "
+          f"{int(train_rows['label'].sum()):,} positives; alpha={alpha}")
+    return recs_from_scored(rows, k)
