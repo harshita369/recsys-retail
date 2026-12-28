@@ -1,7 +1,7 @@
 """Run models on the temporal splits and log metrics to reports/results.csv."""
 from pathlib import Path
 from typing import Callable, Dict, List
-
+from src.recsys.ranker import recommend_ranker
 import pandas as pd
 
 from src.recsys.baseline import recommend_popularity
@@ -78,6 +78,7 @@ def main() -> None:
         ("popularity", recommend_popularity),
         ("item_cf", recommend_item_cf),
         (f"mf_{mf_backend()}", recommend_mf),
+        ("ranker_lgbm", recommend_ranker),
     ]
     rows = []
     for name, fn in models:
